@@ -1,6 +1,8 @@
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import { handleIncoming } from '../ingest';
+import { findParsedExternalIds } from '../known-ingest-ids';
+import type { IngestSource } from '../ingest';
 import { parseStayfolioEmailWithRealId } from '../parsers/stayfolio-email-enrich';
 import { parseImwebEmail } from '../parsers/imweb-email';
 import { withStayfolioSubject } from '../parsers/stayfolio-email';
@@ -23,7 +25,43 @@ import { extractPlainText } from './extract-text';
 // 온 재예약 메일만 조용히 빠짐(ingest_log에 흔적조차 없었음). 그래서 seen 여부로 거르지 않고
 // 최근 며칠치를 매번 다시 훑는다 — handleIncoming이 (source, external_id) unique 제약으로
 // 이미 처리한 메일은 값싸게 'duplicate'로 걸러주므로 재처리 비용은 없다.
+//   → 정정(2026-12): "값싸게"가 아니었다. 본문을 내려받고 파싱한 다음에야 걸러져서, 이미 처리한 메일
+//   수십 통만으로 폴링이 20~30초 걸렸다. 그래서 아래 skipAlreadyParsed 가 본문을 받기 *전에*
+//   Message-ID 만 가져와 ingest_log 에서 이미 'parsed' 인 것을 건너뛴다. seen 여부로 거르지 않는
+//   원칙(검색 조건)은 그대로고, 조회가 실패하면 예전처럼 전부 내려받는다.
 const LOOKBACK_DAYS = 30;
+
+// 본문 다운로드 전에, 이미 완전히 처리된('parsed') 메일의 UID 를 걸러낸다.
+//  - 봉투(envelope)만 한 번에 가져와(본문 X) Message-ID 를 얻고, ingest_log 를 한 번에 조회한다.
+//  - external_id 는 아래 수집 루프가 쓰는 것과 반드시 같아야 한다(= parsedMail.messageId ?? gmail-uid-N).
+//    아임웹은 제목에 따라 'subscription:' 접두어가 붙으므로 idFor 로 같은 분기를 재현한다.
+//  - 'parsed' 만 건너뛴다. received/parse_failed 는 handleIncoming 이 재시도하는 대상이라(2026-09 박재홍님
+//    예약 유실 사고) 여기서 거르면 안 된다 — findParsedExternalIds 가 parsed 만 돌려준다.
+//  - 어디서든 실패하면 전부 내려받는 예전 동작으로 돌아간다(속도 최적화일 뿐, 정확성의 근거가 아님).
+async function skipAlreadyParsed(
+  client: ImapFlow,
+  uids: number[],
+  source: IngestSource,
+  idFor: (messageId: string, subject: string) => string,
+): Promise<{ todo: number[]; skipped: number }> {
+  if (uids.length === 0) return { todo: [], skipped: 0 };
+  try {
+    const ids = new Map<number, string>();
+    for await (const msg of client.fetch(uids, { envelope: true }, { uid: true })) {
+      const messageId = msg.envelope?.messageId ?? `gmail-uid-${msg.uid}`;
+      ids.set(msg.uid, idFor(messageId, msg.envelope?.subject ?? ''));
+    }
+    const known = await findParsedExternalIds(source, [...ids.values()]);
+    if (known.size === 0) return { todo: uids, skipped: 0 };
+    const todo = uids.filter((uid) => {
+      const id = ids.get(uid);
+      return !(id !== undefined && known.has(id));
+    });
+    return { todo, skipped: uids.length - todo.length };
+  } catch {
+    return { todo: uids, skipped: 0 };
+  }
+}
 
 export interface PollResult {
   checked: number;
@@ -71,7 +109,17 @@ export async function pollGmailStayfolioInbox(): Promise<PollResult> {
       { since, from: STAYFOLIO_SENDER },
       { uid: true },
     );
-    const uids = searchResult === false ? [] : searchResult;
+    const allUids = searchResult === false ? [] : searchResult;
+
+    // 이미 처리된 메일은 내려받지 않는다. 건너뛴 것도 "확인한 중복"으로 세어 크론 응답의 의미를 유지한다.
+    const { todo: uids, skipped } = await skipAlreadyParsed(
+      client,
+      allUids,
+      'stayfolio_email',
+      (messageId) => messageId,
+    );
+    result.checked += skipped;
+    result.duplicate += skipped;
 
     for (const uid of uids) {
       result.checked++;
@@ -159,7 +207,18 @@ export async function pollGmailImwebInbox(): Promise<PollResult> {
       { since, from: IMWEB_RELAY_SENDER },
       { uid: true },
     );
-    const uids = searchResult === false ? [] : searchResult;
+    const allUids = searchResult === false ? [] : searchResult;
+
+    // external_id 는 아래 수집 분기와 같아야 한다: 월간구독 제목이면 'subscription:' 접두어.
+    const { todo: uids, skipped } = await skipAlreadyParsed(
+      client,
+      allUids,
+      'imweb_email',
+      (messageId, subject) =>
+        isSubscriptionSubject(subject) ? `subscription:${messageId}` : messageId,
+    );
+    result.checked += skipped;
+    result.duplicate += skipped;
 
     for (const uid of uids) {
       result.checked++;

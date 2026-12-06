@@ -11,7 +11,22 @@ const mockClient = {
   download: vi.fn(),
   messageFlagsAdd: vi.fn(),
   logout: vi.fn(),
+  // 사전 필터가 쓰는 봉투(envelope)만 가져오기 — 기본은 "아무것도 안 돌려줌"(= 거르는 게 없음).
+  fetch: vi.fn(),
 };
+
+type Envelope = { uid: number; envelope: { messageId?: string; subject?: string } };
+function envelopes(list: Envelope[]) {
+  return (async function* () {
+    for (const e of list) yield e;
+  })();
+}
+
+// 이미 'parsed' 로 끝난 external_id 집합을 돌려주는 사전 필터. 기본은 빈 집합.
+const mockFindParsed = vi.fn();
+vi.mock('../known-ingest-ids', () => ({
+  findParsedExternalIds: (...args: unknown[]) => mockFindParsed(...args),
+}));
 
 vi.mock('imapflow', () => ({
   ImapFlow: vi.fn(() => mockClient),
@@ -42,9 +57,16 @@ vi.mock('../ingest-subscription', () => ({
 
 import { pollGmailStayfolioInbox, pollGmailImwebInbox } from './poll-gmail';
 
+beforeEach(() => {
+  mockClient.fetch.mockImplementation(() => envelopes([]));
+  mockFindParsed.mockResolvedValue(new Set<string>());
+});
+
 describe('pollGmailStayfolioInbox', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockClient.fetch.mockImplementation(() => envelopes([]));
+    mockFindParsed.mockResolvedValue(new Set<string>());
     mockClient.getMailboxLock.mockResolvedValue(mockLock);
     process.env.GMAIL_MAIL_USER = 'test@gmail.com';
     process.env.GMAIL_MAIL_APP_PASSWORD = 'app-pw';
@@ -148,9 +170,137 @@ describe('pollGmailStayfolioInbox', () => {
   });
 });
 
+describe('이미 처리한(parsed) 메일은 본문을 내려받지 않고 건너뛴다(사전 필터)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockClient.fetch.mockImplementation(() => envelopes([]));
+    mockFindParsed.mockResolvedValue(new Set<string>());
+    mockClient.getMailboxLock.mockResolvedValue(mockLock);
+    process.env.GMAIL_MAIL_USER = 'test@gmail.com';
+    process.env.GMAIL_MAIL_APP_PASSWORD = 'app-pw';
+  });
+
+  it('★ 스테이폴리오: parsed 인 메일은 download·파싱·읽음처리 없이 duplicate 로 센다', async () => {
+    mockClient.search.mockResolvedValue([1, 2, 3]);
+    mockClient.fetch.mockImplementation(() =>
+      envelopes([
+        { uid: 1, envelope: { messageId: '<a>' } },
+        { uid: 2, envelope: { messageId: '<b>' } },
+        { uid: 3, envelope: { messageId: '<c>' } },
+      ]),
+    );
+    mockFindParsed.mockResolvedValue(new Set(['<a>', '<b>']));
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({ messageId: '<c>', text: '새 예약' });
+    mockHandleIncoming.mockResolvedValue({ status: 'parsed', reservationId: 'r1' });
+
+    const result = await pollGmailStayfolioInbox();
+
+    expect(mockClient.download).toHaveBeenCalledTimes(1);
+    expect(mockClient.download).toHaveBeenCalledWith('3', undefined, { uid: true });
+    expect(mockHandleIncoming).toHaveBeenCalledTimes(1);
+    // 건너뛴 2통도 "확인한 메일"로 세어 크론 응답 숫자는 예전과 같은 의미를 유지한다.
+    expect(result).toEqual({ checked: 3, parsed: 1, duplicate: 2, parseFailed: 0, errors: [] });
+    expect(mockClient.messageFlagsAdd).toHaveBeenCalledTimes(1);
+    expect(mockFindParsed).toHaveBeenCalledWith('stayfolio_email', ['<a>', '<b>', '<c>']);
+  });
+
+  it('★ parsed 가 아닌 메일(received/parse_failed)은 사전 필터가 돌려주지 않으므로 그대로 내려받아 재시도한다', async () => {
+    mockClient.search.mockResolvedValue([7]);
+    mockClient.fetch.mockImplementation(() => envelopes([{ uid: 7, envelope: { messageId: '<retry>' } }]));
+    mockFindParsed.mockResolvedValue(new Set<string>()); // parsed 아님
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({ messageId: '<retry>', text: 't' });
+    mockHandleIncoming.mockResolvedValue({ status: 'parsed', reservationId: 'r7' });
+
+    await pollGmailStayfolioInbox();
+
+    expect(mockClient.download).toHaveBeenCalledTimes(1);
+    expect(mockHandleIncoming).toHaveBeenCalledTimes(1);
+  });
+
+  it('★ fail-safe: 봉투 조회가 실패하면 사전 필터 없이 전부 내려받는다(예전 동작 그대로)', async () => {
+    mockClient.search.mockResolvedValue([1, 2]);
+    mockClient.fetch.mockImplementation(() => {
+      throw new Error('IMAP fetch failed');
+    });
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({ messageId: '<x>', text: 't' });
+    mockHandleIncoming.mockResolvedValue({ status: 'duplicate' });
+
+    const result = await pollGmailStayfolioInbox();
+
+    expect(mockClient.download).toHaveBeenCalledTimes(2);
+    expect(result.checked).toBe(2);
+    expect(result.errors).toEqual([]);
+  });
+
+  it('★ fail-safe: 사전 확인이 빈 집합이면(DB 오류 등) 전부 내려받는다', async () => {
+    mockClient.search.mockResolvedValue([1, 2]);
+    mockClient.fetch.mockImplementation(() =>
+      envelopes([
+        { uid: 1, envelope: { messageId: '<a>' } },
+        { uid: 2, envelope: { messageId: '<b>' } },
+      ]),
+    );
+    mockFindParsed.mockResolvedValue(new Set<string>());
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({ messageId: '<a>', text: 't' });
+    mockHandleIncoming.mockResolvedValue({ status: 'duplicate' });
+
+    await pollGmailStayfolioInbox();
+
+    expect(mockClient.download).toHaveBeenCalledTimes(2);
+  });
+
+  it('Message-ID 가 없는 메일은 폴러가 쓰는 대체 키(gmail-uid-N)로 조회한다', async () => {
+    mockClient.search.mockResolvedValue([42]);
+    mockClient.fetch.mockImplementation(() => envelopes([{ uid: 42, envelope: {} }]));
+    mockFindParsed.mockResolvedValue(new Set(['gmail-uid-42']));
+
+    const result = await pollGmailStayfolioInbox();
+
+    expect(mockFindParsed).toHaveBeenCalledWith('stayfolio_email', ['gmail-uid-42']);
+    expect(mockClient.download).not.toHaveBeenCalled();
+    expect(result.duplicate).toBe(1);
+  });
+
+  it('검색 결과가 없으면 봉투 조회·DB 조회를 하지 않는다', async () => {
+    mockClient.search.mockResolvedValue([]);
+    await pollGmailStayfolioInbox();
+    expect(mockClient.fetch).not.toHaveBeenCalled();
+    expect(mockFindParsed).not.toHaveBeenCalled();
+  });
+
+  it('★ 아임웹: 일반 예약은 <id>, 월간구독 제목은 subscription:<id> 로 조회한다(수집 경로와 같은 분기)', async () => {
+    mockClient.search.mockResolvedValue([10, 11]);
+    mockClient.fetch.mockImplementation(() =>
+      envelopes([
+        { uid: 10, envelope: { messageId: '<iw-a>', subject: '[스테이 온 페이지] 예약이 접수되었습니다.' } },
+        {
+          uid: 11,
+          envelope: {
+            messageId: '<sub-a>',
+            subject: '[스테이 온 페이지] 월간구독4개월 신청에 새 응답이 접수되었습니다.',
+          },
+        },
+      ]),
+    );
+    mockFindParsed.mockResolvedValue(new Set(['<iw-a>', 'subscription:<sub-a>']));
+
+    const result = await pollGmailImwebInbox();
+
+    expect(mockFindParsed).toHaveBeenCalledWith('imweb_email', ['<iw-a>', 'subscription:<sub-a>']);
+    expect(mockClient.download).not.toHaveBeenCalled();
+    expect(result).toEqual({ checked: 2, parsed: 0, duplicate: 2, parseFailed: 0, errors: [] });
+  });
+});
+
 describe('pollGmailImwebInbox', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockClient.fetch.mockImplementation(() => envelopes([]));
+    mockFindParsed.mockResolvedValue(new Set<string>());
     mockClient.getMailboxLock.mockResolvedValue(mockLock);
     process.env.GMAIL_MAIL_USER = 'test@gmail.com';
     process.env.GMAIL_MAIL_APP_PASSWORD = 'app-pw';
