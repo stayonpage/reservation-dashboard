@@ -106,6 +106,14 @@ export function DashboardRealtime({
 
   // 폰 PWA/PC 탭이 백그라운드·절전·네트워크 단절에서 돌아오면 실시간 연결이 끊긴 채 옛 화면
   // 그대로라서(새로고침해야 맞음) 복귀·네트워크 복구 시점에 한 번 다시 불러온다.
+  // 헤더의 [지금 불러오기](PollNowButton)가 메일 폴링을 끝내면 이 신호를 보낸다 → 새로 들어온
+  // 예약이 realtime 을 기다리지 않고 목록·달력에 바로 반영되도록 전체 재조회.
+  useEffect(() => {
+    const onResyncEvent = () => syncAllRef.current();
+    window.addEventListener('dashboard:resync', onResyncEvent);
+    return () => window.removeEventListener('dashboard:resync', onResyncEvent);
+  }, []);
+
   useEffect(
     () =>
       attachResync({

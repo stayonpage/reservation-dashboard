@@ -14,6 +14,7 @@ import { CHANNEL_LABEL } from '../lib/db-types';
 import type { Channel } from '../lib/types';
 import { isStale, timeAgo, kstTodayISO } from '../lib/format';
 import { DashboardRealtime } from '../components/DashboardRealtime';
+import { PollNowButton } from '../components/PollNowButton';
 import { signOut } from './login/actions';
 
 const CHANNELS: Channel[] = ['naver', 'stayfolio', 'imweb'];
@@ -23,6 +24,10 @@ const CHANNELS: Channel[] = ['naver', 'stayfolio', 'imweb'];
 // 데이터를 HTML 에 구워 넣는다 → 새로고침해도 옛 데이터가 보이고(서버 액션의 revalidatePath 가 돌 때만
 // 갱신), 폰·PC 화면이 어긋난다(2026-10 확인: 이 커밋 전 빌드는 ƒ, 이후는 ○). 동적 렌더링을 강제한다.
 export const dynamic = 'force-dynamic';
+
+// [지금 불러오기] 서버 액션(lib/poll-actions.ts)이 이 페이지의 함수 한도를 따른다. IMAP 3곳을 도는 데
+// 기본 10초로는 빠듯해 60초(Hobby 상한)로 올린다. 일반 페이지 렌더에는 영향 없음.
+export const maxDuration = 60;
 
 export default async function DashboardPage() {
   if (!isSupabaseConfigured()) {
@@ -129,6 +134,7 @@ export default async function DashboardPage() {
               </span>
             );
           })}
+          <PollNowButton />
         </div>
         <p className="sync-note">
           📮 예약 메일 확인 시간: 매일 06:00~21:30, 30분마다 · 밤 22시~아침 6시는
