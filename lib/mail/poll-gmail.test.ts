@@ -25,7 +25,13 @@ function envelopes(list: Envelope[]) {
 // 이미 'parsed' 로 끝난 external_id 집합을 돌려주는 사전 필터. 기본은 빈 집합.
 const mockFindParsed = vi.fn();
 vi.mock('../known-ingest-ids', () => ({
-  findParsedExternalIds: (...args: unknown[]) => mockFindParsed(...args),
+  findHandledExternalIds: (...args: unknown[]) => mockFindParsed(...args),
+}));
+
+// 예약이 아니라 무시하기로 한 메일(회원 가입·입력폼 문의)을 'ignored' 로 기록하는 함수.
+const mockMarkIgnored = vi.fn();
+vi.mock('../ingest-ignore', () => ({
+  markIgnored: (...args: unknown[]) => mockMarkIgnored(...args),
 }));
 
 vi.mock('imapflow', () => ({
@@ -105,7 +111,7 @@ describe('pollGmailStayfolioInbox', () => {
 
     const result = await pollGmailStayfolioInbox();
 
-    expect(result).toEqual({ checked: 1, parsed: 1, duplicate: 0, parseFailed: 0, errors: [] });
+    expect(result).toEqual({ checked: 1, parsed: 1, duplicate: 0, parseFailed: 0, ignored: 0, errors: [] });
     expect(mockHandleIncoming).toHaveBeenCalledWith(
       expect.objectContaining({ source: 'stayfolio_email', externalId: '<sf-1>' }),
     );
@@ -200,7 +206,7 @@ describe('이미 처리한(parsed) 메일은 본문을 내려받지 않고 건�
     expect(mockClient.download).toHaveBeenCalledWith('3', undefined, { uid: true });
     expect(mockHandleIncoming).toHaveBeenCalledTimes(1);
     // 건너뛴 2통도 "확인한 메일"로 세어 크론 응답 숫자는 예전과 같은 의미를 유지한다.
-    expect(result).toEqual({ checked: 3, parsed: 1, duplicate: 2, parseFailed: 0, errors: [] });
+    expect(result).toEqual({ checked: 3, parsed: 1, duplicate: 2, parseFailed: 0, ignored: 0, errors: [] });
     expect(mockClient.messageFlagsAdd).toHaveBeenCalledTimes(1);
     expect(mockFindParsed).toHaveBeenCalledWith('stayfolio_email', ['<a>', '<b>', '<c>']);
   });
@@ -292,7 +298,7 @@ describe('이미 처리한(parsed) 메일은 본문을 내려받지 않고 건�
 
     expect(mockFindParsed).toHaveBeenCalledWith('imweb_email', ['<iw-a>', 'subscription:<sub-a>']);
     expect(mockClient.download).not.toHaveBeenCalled();
-    expect(result).toEqual({ checked: 2, parsed: 0, duplicate: 2, parseFailed: 0, errors: [] });
+    expect(result).toEqual({ checked: 2, parsed: 0, duplicate: 2, parseFailed: 0, ignored: 0, errors: [] });
   });
 });
 
@@ -341,7 +347,7 @@ describe('pollGmailImwebInbox', () => {
 
     const result = await pollGmailImwebInbox();
 
-    expect(result).toEqual({ checked: 1, parsed: 1, duplicate: 0, parseFailed: 0, errors: [] });
+    expect(result).toEqual({ checked: 1, parsed: 1, duplicate: 0, parseFailed: 0, ignored: 0, errors: [] });
     expect(mockHandleIncoming).toHaveBeenCalledWith(
       expect.objectContaining({ source: 'imweb_email', externalId: '<iw-1>' }),
     );
@@ -384,7 +390,7 @@ describe('pollGmailImwebInbox', () => {
       appliedAt: date,
     });
     expect(mockHandleIncoming).not.toHaveBeenCalled();
-    expect(result).toEqual({ checked: 1, parsed: 1, duplicate: 0, parseFailed: 0, errors: [] });
+    expect(result).toEqual({ checked: 1, parsed: 1, duplicate: 0, parseFailed: 0, ignored: 0, errors: [] });
     expect(mockClient.messageFlagsAdd).toHaveBeenCalledWith({ uid: '801' }, ['\\Seen'], { uid: true });
   });
 
@@ -404,5 +410,121 @@ describe('pollGmailImwebInbox', () => {
       expect.objectContaining({ source: 'imweb_email', externalId: '<iw-2>' }),
     );
     expect(mockHandleSubscription).not.toHaveBeenCalled();
+  });
+});
+
+describe('아임웹: 예약이 아닌 알림(회원 가입·입력폼 문의)은 파싱 없이 ignored 로 기록하고 건너뛴다', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockClient.fetch.mockImplementation(() => envelopes([]));
+    mockFindParsed.mockResolvedValue(new Set<string>());
+    mockMarkIgnored.mockResolvedValue(undefined);
+    mockClient.getMailboxLock.mockResolvedValue(mockLock);
+    process.env.GMAIL_MAIL_USER = 'test@gmail.com';
+    process.env.GMAIL_MAIL_APP_PASSWORD = 'app-pw';
+  });
+
+  it('★ 회원 가입 알림: handleIncoming 을 부르지 않고 ignored 기록 + 읽음 처리, parseFailed 로 세지 않는다', async () => {
+    mockClient.search.mockResolvedValue([901]);
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({
+      messageId: '<signup-1>',
+      subject: '[스테이 온 페이지] 새로운 회원이 가입했습니다.',
+      text: '새회원이 가입했습니다.',
+    });
+
+    const result = await pollGmailImwebInbox();
+
+    expect(mockHandleIncoming).not.toHaveBeenCalled();
+    expect(mockHandleSubscription).not.toHaveBeenCalled();
+    expect(mockMarkIgnored).toHaveBeenCalledWith('imweb_email', '<signup-1>', expect.any(String));
+    expect(mockClient.messageFlagsAdd).toHaveBeenCalledWith({ uid: '901' }, ['\\Seen'], { uid: true });
+    expect(result).toEqual({ checked: 1, parsed: 0, duplicate: 0, parseFailed: 0, ignored: 1, errors: [] });
+  });
+
+  it('입력폼 문의(예약문의 등)도 같은 방식으로 무시한다', async () => {
+    mockClient.search.mockResolvedValue([902]);
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({
+      messageId: '<inq-1>',
+      subject: '[스테이 온 페이지] 예약문의에 새 응답이 접수되었습니다.',
+      text: '문의 내용',
+    });
+
+    const result = await pollGmailImwebInbox();
+
+    expect(mockHandleIncoming).not.toHaveBeenCalled();
+    expect(mockMarkIgnored).toHaveBeenCalledWith('imweb_email', '<inq-1>', expect.any(String));
+    expect(result.ignored).toBe(1);
+  });
+
+  it('★ 월간구독 신청은 같은 "새 응답이 접수되었습니다" 꼴이어도 무시하지 않고 구독 경로로 간다', async () => {
+    mockClient.search.mockResolvedValue([903]);
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({
+      messageId: '<sub-2>',
+      subject: '[스테이 온 페이지] 월간구독4개월 신청에 새 응답이 접수되었습니다.',
+      text: '이름\n홍길동',
+    });
+    mockHandleSubscription.mockResolvedValue({ status: 'parsed' });
+
+    const result = await pollGmailImwebInbox();
+
+    expect(mockMarkIgnored).not.toHaveBeenCalled();
+    expect(mockHandleSubscription).toHaveBeenCalledTimes(1);
+    expect(result.ignored).toBe(0);
+    expect(result.parsed).toBe(1);
+  });
+
+  it('★ 진짜 예약 메일은 무시하지 않는다', async () => {
+    mockClient.search.mockResolvedValue([904]);
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({
+      messageId: '<res-1>',
+      subject: '[스테이 온 페이지] 예약이 접수되어 입금 확인이 필요합니다.',
+      text: '예약 내용',
+    });
+    mockHandleIncoming.mockResolvedValue({ status: 'parsed', reservationId: 'r1' });
+
+    const result = await pollGmailImwebInbox();
+
+    expect(mockMarkIgnored).not.toHaveBeenCalled();
+    expect(mockHandleIncoming).toHaveBeenCalledTimes(1);
+    expect(result.ignored).toBe(0);
+  });
+
+  it('★ ignored 기록에 실패하면 읽음 처리하지 않고 오류로 남긴다(다음 폴링에서 재시도)', async () => {
+    mockClient.search.mockResolvedValue([905]);
+    mockClient.download.mockResolvedValue({ content: Buffer.from('raw') });
+    mockParsed.mockResolvedValue({
+      messageId: '<signup-2>',
+      subject: '[스테이 온 페이지] 새로운 회원이 가입했습니다.',
+      text: 't',
+    });
+    mockMarkIgnored.mockRejectedValue(new Error('DB down'));
+
+    const result = await pollGmailImwebInbox();
+
+    expect(result.errors).toHaveLength(1);
+    expect(result.ignored).toBe(0);
+    expect(mockClient.messageFlagsAdd).not.toHaveBeenCalled();
+  });
+
+  it('★ 사전 필터는 이미 ignored 인 메일도 건너뛴다(내려받지 않음)', async () => {
+    mockClient.search.mockResolvedValue([906]);
+    mockClient.fetch.mockImplementation(() =>
+      envelopes([
+        {
+          uid: 906,
+          envelope: { messageId: '<signup-3>', subject: '[스테이 온 페이지] 새로운 회원이 가입했습니다.' },
+        },
+      ]),
+    );
+    mockFindParsed.mockResolvedValue(new Set(['<signup-3>'])); // 'parsed' 또는 'ignored' 로 처리 완료
+
+    const result = await pollGmailImwebInbox();
+
+    expect(mockClient.download).not.toHaveBeenCalled();
+    expect(result).toEqual({ checked: 1, parsed: 0, duplicate: 1, parseFailed: 0, ignored: 0, errors: [] });
   });
 });
