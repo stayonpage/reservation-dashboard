@@ -1,4 +1,7 @@
 {
+  "regions": [
+    "icn1"
+  ],
   "functions": {
     "app/**": {
       "memory": 2048
