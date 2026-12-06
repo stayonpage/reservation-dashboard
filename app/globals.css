@@ -102,6 +102,50 @@ h3 {
   white-space: nowrap;
 }
 
+/* [지금 불러오기] — 채널 칩 바로 옆, 칩과 같은 높이·모양의 눌리는 버튼 */
+.poll-now-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--text-dim);
+  background: var(--surface);
+  color: var(--text);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.poll-now-btn:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+.poll-now-btn.done {
+  color: var(--st-confirmed);
+  border-color: var(--st-confirmed);
+}
+.poll-now-btn.fail {
+  color: var(--st-awaiting);
+  border-color: var(--st-awaiting);
+}
+.poll-now-btn .spin {
+  display: inline-block;
+  animation: poll-spin 0.8s linear infinite;
+}
+@keyframes poll-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .poll-now-btn .spin {
+    animation: none;
+  }
+}
+
 .sync-note {
   margin: 6px 0 0;
   font-size: 12px;
