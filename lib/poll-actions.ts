@@ -32,37 +32,29 @@ export async function pollMailNow(): Promise<PollNowResult> {
   const errors: string[] = [];
   let newCount = 0;
 
-  // 네이버(IMAP)와 지메일(스테이폴리오→아임웹 순차)은 서로 다른 서버라 동시에 돌린다.
-  const naver = pollNaverInbox()
-    .then(async (r) => {
-      await recordHeartbeat('naver_email');
-      newCount += r.parsed;
-    })
-    .catch((e) => {
-      console.error('[poll-now:naver] failed:', msg(e));
-      errors.push(`네이버: ${msg(e)}`);
-    });
+  // 세 채널을 동시에 돌린다. 지메일 두 폴러는 최근 N일치를 매번 다시 훑는 구조라(놓침 방지용 설계)
+  // 순차로 돌리면 30초 안팎이 걸렸다 — 소스(채널)가 서로 달라 예약이 겹치지 않으므로 병렬이 안전하다.
+  // (한 소스 *안에서*의 도착순 처리 불변식은 각 폴러가 그대로 지킨다.)
+  const run = (
+    label: string,
+    heartbeat: 'naver_email' | 'stayfolio_email' | 'imweb_email',
+    poll: () => Promise<{ parsed: number }>,
+  ) =>
+    poll()
+      .then(async (r) => {
+        await recordHeartbeat(heartbeat);
+        newCount += r.parsed;
+      })
+      .catch((e) => {
+        console.error(`[poll-now:${label}] failed:`, msg(e));
+        errors.push(`${label}: ${msg(e)}`);
+      });
 
-  const gmail = (async () => {
-    try {
-      const r = await pollGmailStayfolioInbox();
-      await recordHeartbeat('stayfolio_email');
-      newCount += r.parsed;
-    } catch (e) {
-      console.error('[poll-now:stayfolio] failed:', msg(e));
-      errors.push(`스테이폴리오: ${msg(e)}`);
-    }
-    try {
-      const r = await pollGmailImwebInbox();
-      await recordHeartbeat('imweb_email');
-      newCount += r.parsed;
-    } catch (e) {
-      console.error('[poll-now:imweb] failed:', msg(e));
-      errors.push(`아임웹: ${msg(e)}`);
-    }
-  })();
-
-  await Promise.all([naver, gmail]);
+  await Promise.all([
+    run('네이버', 'naver_email', pollNaverInbox),
+    run('스테이폴리오', 'stayfolio_email', pollGmailStayfolioInbox),
+    run('아임웹', 'imweb_email', pollGmailImwebInbox),
+  ]);
 
   revalidatePath('/');
   return { ok: errors.length === 0, newCount, errors };

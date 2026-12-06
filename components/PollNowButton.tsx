@@ -18,6 +18,7 @@ export function PollNowButton() {
   const router = useRouter();
   const [state, setState] = useState<State>({ kind: 'idle' });
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [elapsed, setElapsed] = useState(0);
 
   useEffect(
     () => () => {
@@ -25,6 +26,14 @@ export function PollNowButton() {
     },
     [],
   );
+
+  // 메일함 3곳을 훑느라 십수 초 걸릴 수 있다 — 멈춘 게 아니란 걸 보이도록 경과 초를 센다.
+  useEffect(() => {
+    if (state.kind !== 'loading') return;
+    setElapsed(0);
+    const t = setInterval(() => setElapsed((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [state.kind]);
 
   const onClick = async () => {
     if (state.kind === 'loading') return;
@@ -48,7 +57,7 @@ export function PollNowButton() {
   const label =
     state.kind === 'loading' ? (
       <>
-        <span className="spin" aria-hidden="true">↻</span> 불러오는 중…
+        <span className="spin" aria-hidden="true">↻</span> 불러오는 중… {elapsed}초
       </>
     ) : state.kind === 'done' ? (
       <>✓ {state.newCount > 0 ? `새 메일 ${state.newCount}건 반영` : '새 메일 없음'}</>
