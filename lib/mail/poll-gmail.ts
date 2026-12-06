@@ -1,12 +1,14 @@
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import { handleIncoming } from '../ingest';
-import { findParsedExternalIds } from '../known-ingest-ids';
+import { findHandledExternalIds } from '../known-ingest-ids';
+import { markIgnored } from '../ingest-ignore';
 import type { IngestSource } from '../ingest';
 import { parseStayfolioEmailWithRealId } from '../parsers/stayfolio-email-enrich';
 import { parseImwebEmail } from '../parsers/imweb-email';
 import { withStayfolioSubject } from '../parsers/stayfolio-email';
 import { isSubscriptionSubject } from '../parsers/subscription-email';
+import { isIgnorableImwebNotice } from '../parsers/imweb-notice';
 import { handleSubscriptionIncoming } from '../ingest-subscription';
 import { extractPlainText } from './extract-text';
 
@@ -26,19 +28,19 @@ import { extractPlainText } from './extract-text';
 // 최근 며칠치를 매번 다시 훑는다 — handleIncoming이 (source, external_id) unique 제약으로
 // 이미 처리한 메일은 값싸게 'duplicate'로 걸러주므로 재처리 비용은 없다.
 //   → 정정(2026-12): "값싸게"가 아니었다. 본문을 내려받고 파싱한 다음에야 걸러져서, 이미 처리한 메일
-//   수십 통만으로 폴링이 20~30초 걸렸다. 그래서 아래 skipAlreadyParsed 가 본문을 받기 *전에*
+//   수십 통만으로 폴링이 20~30초 걸렸다. 그래서 아래 skipAlreadyHandled 가 본문을 받기 *전에*
 //   Message-ID 만 가져와 ingest_log 에서 이미 'parsed' 인 것을 건너뛴다. seen 여부로 거르지 않는
 //   원칙(검색 조건)은 그대로고, 조회가 실패하면 예전처럼 전부 내려받는다.
 const LOOKBACK_DAYS = 30;
 
-// 본문 다운로드 전에, 이미 완전히 처리된('parsed') 메일의 UID 를 걸러낸다.
+// 본문 다운로드 전에, 이미 완전히 처리된('parsed') 또는 무시 판정된('ignored') 메일의 UID 를 걸러낸다.
 //  - 봉투(envelope)만 한 번에 가져와(본문 X) Message-ID 를 얻고, ingest_log 를 한 번에 조회한다.
 //  - external_id 는 아래 수집 루프가 쓰는 것과 반드시 같아야 한다(= parsedMail.messageId ?? gmail-uid-N).
 //    아임웹은 제목에 따라 'subscription:' 접두어가 붙으므로 idFor 로 같은 분기를 재현한다.
-//  - 'parsed' 만 건너뛴다. received/parse_failed 는 handleIncoming 이 재시도하는 대상이라(2026-09 박재홍님
-//    예약 유실 사고) 여기서 거르면 안 된다 — findParsedExternalIds 가 parsed 만 돌려준다.
+//  - 'parsed'/'ignored' 만 건너뛴다. received/parse_failed 는 handleIncoming 이 재시도하는 대상이라(2026-09 박재홍님
+//    예약 유실 사고) 여기서 거르면 안 된다 — findHandledExternalIds 가 parsed/ignored 만 돌려준다.
 //  - 어디서든 실패하면 전부 내려받는 예전 동작으로 돌아간다(속도 최적화일 뿐, 정확성의 근거가 아님).
-async function skipAlreadyParsed(
+async function skipAlreadyHandled(
   client: ImapFlow,
   uids: number[],
   source: IngestSource,
@@ -51,7 +53,7 @@ async function skipAlreadyParsed(
       const messageId = msg.envelope?.messageId ?? `gmail-uid-${msg.uid}`;
       ids.set(msg.uid, idFor(messageId, msg.envelope?.subject ?? ''));
     }
-    const known = await findParsedExternalIds(source, [...ids.values()]);
+    const known = await findHandledExternalIds(source, [...ids.values()]);
     if (known.size === 0) return { todo: uids, skipped: 0 };
     const todo = uids.filter((uid) => {
       const id = ids.get(uid);
@@ -68,6 +70,8 @@ export interface PollResult {
   parsed: number;
   duplicate: number;
   parseFailed: number;
+  /** 예약이 아니라 파싱하지 않고 무시 처리한 메일(회원 가입·입력폼 문의 — 아임웹) */
+  ignored: number;
   errors: string[];
 }
 
@@ -95,6 +99,7 @@ export async function pollGmailStayfolioInbox(): Promise<PollResult> {
     parsed: 0,
     duplicate: 0,
     parseFailed: 0,
+    ignored: 0,
     errors: [],
   };
 
@@ -112,7 +117,7 @@ export async function pollGmailStayfolioInbox(): Promise<PollResult> {
     const allUids = searchResult === false ? [] : searchResult;
 
     // 이미 처리된 메일은 내려받지 않는다. 건너뛴 것도 "확인한 중복"으로 세어 크론 응답의 의미를 유지한다.
-    const { todo: uids, skipped } = await skipAlreadyParsed(
+    const { todo: uids, skipped } = await skipAlreadyHandled(
       client,
       allUids,
       'stayfolio_email',
@@ -194,6 +199,7 @@ export async function pollGmailImwebInbox(): Promise<PollResult> {
     parsed: 0,
     duplicate: 0,
     parseFailed: 0,
+    ignored: 0,
     errors: [],
   };
 
@@ -210,7 +216,7 @@ export async function pollGmailImwebInbox(): Promise<PollResult> {
     const allUids = searchResult === false ? [] : searchResult;
 
     // external_id 는 아래 수집 분기와 같아야 한다: 월간구독 제목이면 'subscription:' 접두어.
-    const { todo: uids, skipped } = await skipAlreadyParsed(
+    const { todo: uids, skipped } = await skipAlreadyHandled(
       client,
       allUids,
       'imweb_email',
@@ -230,9 +236,24 @@ export async function pollGmailImwebInbox(): Promise<PollResult> {
         const externalId = parsedMail.messageId ?? `gmail-uid-${uid}`;
         const text = extractPlainText(parsedMail);
 
+        const subject = parsedMail.subject ?? '';
+
+        // 예약이 아닌 알림(회원 가입·입력폼 문의)은 예약 파서가 영원히 못 읽어 parse_failed 로 남고
+        // 재시도 대상이라 폴링마다 다시 내려받았다 → 파싱하지 않고 'ignored' 로 기록해 건너뛴다.
+        // (월간구독 신청은 isIgnorableImwebNotice 가 항상 제외 — 아래 구독 경로로 간다.)
+        if (isIgnorableImwebNotice(subject)) {
+          await markIgnored('imweb_email', externalId, `예약 아닌 아임웹 알림: ${subject.slice(0, 60)}`);
+          result.ignored++;
+          await client.messageFlagsAdd(
+            { uid: String(uid) },
+            ['\\Seen'],
+            { uid: true },
+          );
+          continue;
+        }
+
         // 입력폼 "월간구독N개월 신청" 알림은 예약이 아니라 구독 — 제목으로 분기한다
         // (예약 파서로 보내면 parse_failed 만 쌓인다). 그 외 모든 메일은 기존 경로 그대로.
-        const subject = parsedMail.subject ?? '';
         const outcome = isSubscriptionSubject(subject)
           ? await handleSubscriptionIncoming({
               externalId,

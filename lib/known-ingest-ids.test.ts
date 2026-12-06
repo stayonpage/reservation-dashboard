@@ -5,23 +5,27 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 type Resp = { data: { external_id: string }[] | null; error: { message: string } | null };
 let responder: (ids: string[]) => Resp = () => ({ data: [], error: null });
 
-const calls: { source?: unknown; status?: unknown; ids?: string[] }[] = [];
+const calls: { source?: unknown; statuses?: string[]; ids?: string[] }[] = [];
 
 const mockClient = {
   from: vi.fn((table: string) => {
     expect(table).toBe('ingest_log');
-    const call: { source?: unknown; status?: unknown; ids?: string[] } = {};
+    const call: { source?: unknown; statuses?: string[]; ids?: string[] } = {};
     calls.push(call);
+    // status 필터(.in('status', …))는 체인을 이어가고, 마지막 .in('external_id', …)이 결과를 돌려준다.
     const builder = {
       select: vi.fn(() => builder),
       eq: vi.fn((col: string, val: unknown) => {
         if (col === 'source') call.source = val;
-        if (col === 'status') call.status = val;
         return builder;
       }),
-      in: vi.fn((_col: string, ids: string[]) => {
-        call.ids = ids;
-        return Promise.resolve(responder(ids));
+      in: vi.fn((col: string, vals: string[]) => {
+        if (col === 'status') {
+          call.statuses = vals;
+          return builder;
+        }
+        call.ids = vals;
+        return Promise.resolve(responder(vals));
       }),
     };
     return builder;
@@ -30,9 +34,9 @@ const mockClient = {
 
 vi.mock('@supabase/supabase-js', () => ({ createClient: vi.fn(() => mockClient) }));
 
-const { findParsedExternalIds } = await import('./known-ingest-ids');
+const { findHandledExternalIds: findParsedExternalIds } = await import('./known-ingest-ids');
 
-describe('findParsedExternalIds', () => {
+describe('findHandledExternalIds', () => {
   beforeEach(() => {
     calls.length = 0;
     responder = () => ({ data: [], error: null });
@@ -44,12 +48,14 @@ describe('findParsedExternalIds', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('★ 해당 소스 + status=parsed 로만 조회한다(received/parse_failed 는 재시도 대상이라 제외)', async () => {
+  it('★ 해당 소스 + status ∈ {parsed, ignored} 로만 조회한다(received/parse_failed 는 재시도 대상이라 제외)', async () => {
     responder = () => ({ data: [{ external_id: '<a>' }], error: null });
     const r = await findParsedExternalIds('imweb_email', ['<a>', '<b>']);
 
     expect(calls[0].source).toBe('imweb_email');
-    expect(calls[0].status).toBe('parsed');
+    expect(calls[0].statuses).toEqual(['parsed', 'ignored']);
+    expect(calls[0].statuses).not.toContain('parse_failed');
+    expect(calls[0].statuses).not.toContain('received');
     expect([...r]).toEqual(['<a>']);
   });
 

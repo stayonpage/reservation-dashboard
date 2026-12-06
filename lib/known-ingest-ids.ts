@@ -9,7 +9,8 @@ import type { IngestSource } from './ingest';
 // 20~30초 걸렸다(수동 [지금 불러오기] 버튼에서 확인).
 //
 // 안전 원칙: 이 함수는 속도 최적화일 뿐 정확성의 근거가 아니다.
-//  · 'parsed' 만 돌려준다 — handleIncoming 이 중복으로 치는 조건과 정확히 같다.
+//  · 'parsed'(예약 처리 완료) 와 'ignored'(예약 아님으로 판정해 무시 — ingest-ignore.ts) 만 돌려준다.
+//    parsed 는 handleIncoming 이 중복으로 치는 조건과 같고, ignored 는 다시 볼 이유가 없는 메일이다.
 //    'received'/'parse_failed' 는 재시도 대상이라(2026-09 박재홍님 예약 유실 사고) 절대 포함하지 않는다.
 //  · 조회가 실패하면 빈 집합을 돌려 폴러가 예전처럼 전부 내려받게 한다(fail-safe).
 // service_role 키 사용 — 서버 전용.
@@ -23,7 +24,7 @@ const supabase = createClient(
 // PostgREST GET 쿼리스트링 길이 한도 안에서 Message-ID(수십~백여 자) 여러 개를 안전하게 담는 크기.
 const CHUNK = 30;
 
-export async function findParsedExternalIds(
+export async function findHandledExternalIds(
   source: IngestSource,
   externalIds: string[],
 ): Promise<Set<string>> {
@@ -41,7 +42,7 @@ export async function findParsedExternalIds(
         .from('ingest_log')
         .select('external_id')
         .eq('source', source)
-        .eq('status', 'parsed')
+        .in('status', ['parsed', 'ignored'])
         .in('external_id', ids),
     ),
   );
