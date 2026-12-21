@@ -26,6 +26,25 @@ export function datesInRange(checkIn: string, checkOut: string): string[] {
   return dates;
 }
 
+type Occupant = Pick<Reservation, 'room_name' | 'check_in' | 'check_out' | 'status'> & { id?: string };
+
+/** iso 날짜를 점유한 4개 page 객실 예약들을 객실 코드별로 모은다(활성 예약만 넘길 것). */
+function coverageOf(active: Occupant[], iso: string): Map<string, Occupant[]> {
+  const byRoom = new Map<string, Occupant[]>();
+  for (const r of active) {
+    if (r.check_in <= iso && iso < r.check_out) {
+      const code = roomCodeOf(r.room_name);
+      if (code && TODAY_PAGE_ROOM_CODES.includes(code)) {
+        byRoom.set(code, [...(byRoom.get(code) ?? []), r]);
+      }
+    }
+  }
+  return byRoom;
+}
+
+const isFull = (byRoom: Map<string, Occupant[]>) =>
+  TODAY_PAGE_ROOM_CODES.every((c) => byRoom.has(c));
+
 /**
  * candidateDates 중, 4개 page 객실(page26/452/8/127)에 활성 예약(status≠cancelled)이
  * 전부 걸려 있는 날짜만 추려서 반환한다 — "오늘의 페이지"를 더 받으면 안 되는 날짜.
@@ -35,17 +54,42 @@ export function findFullTodayPageDates(
   candidateDates: string[],
 ): string[] {
   const active = reservations.filter((r) => r.status !== 'cancelled');
+  return candidateDates.filter((iso) => isFull(coverageOf(active, iso)));
+}
 
-  const result: string[] = [];
+// ── "아임웹에서 막았음" 확인(ack) ────────────────────────────────────────────
+// 아임웹엔 API 가 없어 대시보드가 막았는지 알 수 없다. 그래서 직원이 날짜별로 "막았음"을 누르면 그
+// 날짜를 숨긴다. 단 숨김은 "그 날짜를 채운 예약 구성"(지문)에 묶는다 — 예약이 취소돼 비었다가 다른
+// 예약으로 다시 차면 지문이 달라져 경고가 다시 떠야 새 만석을 놓치지 않는다.
+
+export interface FullTodayPageDate {
+  date: string;
+  /** 그 날짜를 채운 예약 id 를 정렬·중복제거해 ','로 이은 값. 예약 구성이 바뀌면 달라진다. */
+  fingerprint: string;
+}
+
+export function findFullTodayPageDatesWithFingerprint(
+  reservations: (Pick<Reservation, 'room_name' | 'check_in' | 'check_out' | 'status'> & {
+    id: string;
+  })[],
+  candidateDates: string[],
+): FullTodayPageDate[] {
+  const active = reservations.filter((r) => r.status !== 'cancelled');
+  const result: FullTodayPageDate[] = [];
   for (const iso of candidateDates) {
-    const occupied = new Set<string>();
-    for (const r of active) {
-      if (r.check_in <= iso && iso < r.check_out) {
-        const code = roomCodeOf(r.room_name);
-        if (code && TODAY_PAGE_ROOM_CODES.includes(code)) occupied.add(code);
-      }
-    }
-    if (TODAY_PAGE_ROOM_CODES.every((c) => occupied.has(c))) result.push(iso);
+    const byRoom = coverageOf(active, iso);
+    if (!isFull(byRoom)) continue;
+    const ids = new Set<string>();
+    for (const list of byRoom.values()) for (const r of list) ids.add(r.id as string);
+    result.push({ date: iso, fingerprint: [...ids].sort().join(',') });
   }
   return result;
+}
+
+/** acks(날짜 → 막았음을 눌렀을 때의 지문)와 지문이 같은 날짜는 숨기고, 나머지만 돌려준다. */
+export function unacknowledgedFullDates(
+  full: FullTodayPageDate[],
+  acks: Record<string, string>,
+): FullTodayPageDate[] {
+  return full.filter((f) => acks[f.date] !== f.fingerprint);
 }

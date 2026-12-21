@@ -1053,6 +1053,41 @@ section {
   color: var(--text-dim);
 }
 
+.today-page-alert-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.today-page-alert-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.today-page-alert-date {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.today-page-alert-ack {
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--st-awaiting);
+  background: var(--surface);
+  color: var(--st-awaiting);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
 .manual-entry-toggle {
   width: 100%;
   font-size: 13px;
