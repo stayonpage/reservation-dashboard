@@ -9,6 +9,7 @@ import {
   getTodayPageAssignedReservationIds,
   getSubscriptions,
   getSubscriptionShipments,
+  getTodayPageAcks,
 } from '../lib/queries';
 import { CHANNEL_LABEL } from '../lib/db-types';
 import type { Channel } from '../lib/types';
@@ -63,8 +64,9 @@ export default async function DashboardPage() {
     withTransientRetry(() => getTodayPageAssignedReservationIds(supabase)),
     withTransientRetry(() => getSubscriptions(supabase)),
     withTransientRetry(() => getSubscriptionShipments(supabase)),
+    withTransientRetry(() => getTodayPageAcks(supabase)),
   ]);
-  const names = ['getReservations', 'getBlockTasks', 'getLastSyncByChannel', 'getPendingReservationChanges', 'getTodayPageAssignedReservationIds', 'getSubscriptions', 'getSubscriptionShipments'] as const;
+  const names = ['getReservations', 'getBlockTasks', 'getLastSyncByChannel', 'getPendingReservationChanges', 'getTodayPageAssignedReservationIds', 'getSubscriptions', 'getSubscriptionShipments', 'getTodayPageAcks'] as const;
   const failed = settled.flatMap((r, i) =>
     r.status === 'rejected' ? [{ name: names[i], reason: r.reason }] : [],
   );
@@ -77,7 +79,7 @@ export default async function DashboardPage() {
     }
     throw failed[0].reason;
   }
-  const [reservations, blockTasks, lastSync, pendingChanges, todayPageAssignedIds, subscriptions, subscriptionShipments] = settled.map(
+  const [reservations, blockTasks, lastSync, pendingChanges, todayPageAssignedIds, subscriptions, subscriptionShipments, todayPageAcks] = settled.map(
     (r) => (r as PromiseFulfilledResult<unknown>).value,
   ) as [
     Awaited<ReturnType<typeof getReservations>>,
@@ -87,6 +89,7 @@ export default async function DashboardPage() {
     Awaited<ReturnType<typeof getTodayPageAssignedReservationIds>>,
     Awaited<ReturnType<typeof getSubscriptions>>,
     Awaited<ReturnType<typeof getSubscriptionShipments>>,
+    Awaited<ReturnType<typeof getTodayPageAcks>>,
   ];
 
   const now = new Date();
@@ -149,6 +152,7 @@ export default async function DashboardPage() {
         initialTodayPageAssignedIds={todayPageAssignedIds}
         initialSubscriptions={subscriptions}
         initialSubscriptionShipments={subscriptionShipments}
+        initialTodayPageAcks={todayPageAcks}
         todayISO={todayISO}
       />
     </main>
