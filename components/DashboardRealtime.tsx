@@ -59,6 +59,8 @@ import type { Channel, PaymentStatus, ReservationOption } from '../lib/types';
 // 4대 폰 간 즉시 반영을 담당한다(design doc 멀티유저 요구). 뮤테이션은 낙관적 업데이트 +
 // 서버 액션 호출 → 곧이어 realtime이 authoritative 값(감사 필드 포함)으로 재동기화.
 
+const TODAY_PAGE_ACK_KEY = 'todayPageBlockAcks';
+
 function upsertById<T extends { id: string }>(list: T[], row: T): T[] {
   const idx = list.findIndex((x) => x.id === row.id);
   if (idx === -1) return [row, ...list];
@@ -93,6 +95,33 @@ export function DashboardRealtime({
     () => new Set(initialTodayPageAssignedIds),
   );
   const [, startTransition] = useTransition();
+
+  // "오늘의 페이지 수동 차단 필요" 경고의 [아임웹에서 막았음] 표시(날짜 → 예약 구성 지문).
+  // 임시(2026-12): 이 기기(브라우저)에만 저장한다. 직원 전원에게 공유되도록 DB 로 옮길 예정.
+  // SSR 과 첫 렌더를 맞추려고 빈 값으로 시작하고 마운트 뒤에 읽는다.
+  const [todayPageAcks, setTodayPageAcks] = useState<Record<string, string>>({});
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(TODAY_PAGE_ACK_KEY);
+      if (raw) setTodayPageAcks(JSON.parse(raw) as Record<string, string>);
+    } catch {
+      // 저장소 접근 불가/손상 시 그냥 표시 없음으로 둔다(경고가 더 보이는 쪽이 안전).
+    }
+  }, []);
+  const handleTodayPageAck = (date: string, fingerprint: string) => {
+    setTodayPageAcks((prev) => {
+      // 지난 날짜 표시는 정리해서 저장소가 계속 커지지 않게 한다.
+      const next = Object.fromEntries(
+        Object.entries({ ...prev, [date]: fingerprint }).filter(([d]) => d >= todayISO),
+      );
+      try {
+        window.localStorage.setItem(TODAY_PAGE_ACK_KEY, JSON.stringify(next));
+      } catch {
+        // 저장 실패해도 이번 화면에선 숨김 유지.
+      }
+      return next;
+    });
+  };
 
   // realtime 핸들러가 최신 reservations 를 참조하되, 구독 useEffect 의 deps 는 [] 로 유지
   // (reservations 를 deps 에 넣으면 예약이 바뀔 때마다 재구독됨).
@@ -597,7 +626,11 @@ export function DashboardRealtime({
         onCancelReservation={handleCancelReservation}
         onChangeDates={handleChangeDates}
       />
-      <TodayPageBlockAlert reservations={reservations} />
+      <TodayPageBlockAlert
+        reservations={reservations}
+        acks={todayPageAcks}
+        onAck={handleTodayPageAck}
+      />
       <nav className="quick-nav">
         <a href="#changes">
           예약확인
