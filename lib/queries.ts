@@ -256,3 +256,21 @@ export async function getSubscriptionShipments(
   }
   return (data ?? []) as unknown as SubscriptionShipment[];
 }
+
+// "오늘의 페이지 수동 차단 필요" 경고의 확인 표시(0033). 날짜 → 예약 구성 지문.
+// 마이그레이션 전이면 빈 값으로 폴백(경고가 그대로 보이는 쪽이 안전).
+export async function getTodayPageAcks(
+  supabase: SupabaseClient,
+): Promise<Record<string, string>> {
+  const { data, error } = await supabase.from('today_page_acks').select('date,fingerprint');
+  if (error) {
+    if (isMissingTable(error.code)) {
+      console.warn('getTodayPageAcks: 테이블 없음 — 빈 값으로 폴백', error.message);
+      return {};
+    }
+    throw error;
+  }
+  return Object.fromEntries(
+    ((data ?? []) as { date: string; fingerprint: string }[]).map((r) => [r.date, r.fingerprint]),
+  );
+}

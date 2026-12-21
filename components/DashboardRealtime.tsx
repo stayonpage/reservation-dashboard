@@ -9,6 +9,7 @@ import {
   getTodayPageAssignedReservationIds,
   getSubscriptions,
   getSubscriptionShipments,
+  getTodayPageAcks,
 } from '../lib/queries';
 import { attachResync } from '../lib/resync';
 import type {
@@ -53,13 +54,12 @@ import {
   createManualSubscription,
   deleteSubscription,
 } from '../lib/subscription-actions';
+import { ackTodayPageBlock } from '../lib/today-page-ack-actions';
 import type { Channel, PaymentStatus, ReservationOption } from '../lib/types';
 
 // 서버(page.tsx)가 초기 데이터를 fetch해 내려주고, 이 컴포넌트는 realtime 구독으로
 // 4대 폰 간 즉시 반영을 담당한다(design doc 멀티유저 요구). 뮤테이션은 낙관적 업데이트 +
 // 서버 액션 호출 → 곧이어 realtime이 authoritative 값(감사 필드 포함)으로 재동기화.
-
-const TODAY_PAGE_ACK_KEY = 'todayPageBlockAcks';
 
 function upsertById<T extends { id: string }>(list: T[], row: T): T[] {
   const idx = list.findIndex((x) => x.id === row.id);
@@ -76,6 +76,7 @@ export function DashboardRealtime({
   initialTodayPageAssignedIds,
   initialSubscriptions,
   initialSubscriptionShipments,
+  initialTodayPageAcks,
   todayISO,
 }: {
   initialReservations: Reservation[];
@@ -84,6 +85,7 @@ export function DashboardRealtime({
   initialTodayPageAssignedIds: string[];
   initialSubscriptions: Subscription[];
   initialSubscriptionShipments: SubscriptionShipment[];
+  initialTodayPageAcks: Record<string, string>;
   todayISO: string;
 }) {
   const [reservations, setReservations] = useState(initialReservations);
@@ -97,29 +99,24 @@ export function DashboardRealtime({
   const [, startTransition] = useTransition();
 
   // "오늘의 페이지 수동 차단 필요" 경고의 [아임웹에서 막았음] 표시(날짜 → 예약 구성 지문).
-  // 임시(2026-12): 이 기기(브라우저)에만 저장한다. 직원 전원에게 공유되도록 DB 로 옮길 예정.
-  // SSR 과 첫 렌더를 맞추려고 빈 값으로 시작하고 마운트 뒤에 읽는다.
-  const [todayPageAcks, setTodayPageAcks] = useState<Record<string, string>>({});
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(TODAY_PAGE_ACK_KEY);
-      if (raw) setTodayPageAcks(JSON.parse(raw) as Record<string, string>);
-    } catch {
-      // 저장소 접근 불가/손상 시 그냥 표시 없음으로 둔다(경고가 더 보이는 쪽이 안전).
-    }
-  }, []);
+  // DB(today_page_acks, 0033)에 저장해 직원 전원이 공유한다. 낙관적으로 먼저 숨기고,
+  // 저장이 실패하면 되돌린 뒤 알린다(그냥 두면 이 화면에서만 숨겨진 채 다른 직원엔 계속 보임).
+  const [todayPageAcks, setTodayPageAcks] = useState(initialTodayPageAcks);
   const handleTodayPageAck = (date: string, fingerprint: string) => {
-    setTodayPageAcks((prev) => {
-      // 지난 날짜 표시는 정리해서 저장소가 계속 커지지 않게 한다.
-      const next = Object.fromEntries(
-        Object.entries({ ...prev, [date]: fingerprint }).filter(([d]) => d >= todayISO),
-      );
-      try {
-        window.localStorage.setItem(TODAY_PAGE_ACK_KEY, JSON.stringify(next));
-      } catch {
-        // 저장 실패해도 이번 화면에선 숨김 유지.
-      }
-      return next;
+    const prevFingerprint = todayPageAcks[date];
+    setTodayPageAcks((prev) => ({ ...prev, [date]: fingerprint }));
+    startTransition(() => {
+      ackTodayPageBlock(date, fingerprint).then((res) => {
+        if (!res.error) return;
+        console.error('[오늘의 페이지] 확인 표시 저장 실패', res.error);
+        setTodayPageAcks((prev) => {
+          const next = { ...prev };
+          if (prevFingerprint === undefined) delete next[date];
+          else next[date] = prevFingerprint;
+          return next;
+        });
+        if (typeof window !== 'undefined') window.alert('확인 표시 저장 실패: ' + res.error);
+      });
     });
   };
 
@@ -202,6 +199,24 @@ export function DashboardRealtime({
               setShipments((prev) => prev.filter((s) => s.id !== oldId));
             } else {
               setShipments((prev) => upsertById(prev, payload.new as SubscriptionShipment));
+            }
+          },
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'today_page_acks' },
+          (payload) => {
+            if (payload.eventType === 'DELETE') {
+              const oldDate = (payload.old as { date?: string }).date;
+              if (!oldDate) return;
+              setTodayPageAcks((prev) => {
+                const next = { ...prev };
+                delete next[oldDate];
+                return next;
+              });
+            } else {
+              const row = payload.new as { date: string; fingerprint: string };
+              setTodayPageAcks((prev) => ({ ...prev, [row.date]: row.fingerprint }));
             }
           },
         )
@@ -375,18 +390,20 @@ export function DashboardRealtime({
         getTodayPageAssignedReservationIds(sb),
         getSubscriptions(sb),
         getSubscriptionShipments(sb),
+        getTodayPageAcks(sb),
       ]);
     run()
       .catch(
         () => new Promise((r) => setTimeout(r, 3000)).then(run),
       )
-      .then(([res, blk, chg, assignedIds, subs, ships]) => {
+      .then(([res, blk, chg, assignedIds, subs, ships, acks]) => {
         setReservations(res);
         setBlockTasks(blk);
         setChanges(chg);
         setTodayPageAssignedIds(new Set(assignedIds));
         setSubscriptions(subs);
         setShipments(ships);
+        setTodayPageAcks(acks);
       })
       .catch((e) => console.error('[대시보드] 재조회 실패', e));
   };
